@@ -1,9 +1,10 @@
 import crypto from 'crypto';
 import environment from '../configs/environment.js';
 import { IPaymentProvider } from './interfaces/IPaymentProvider.js';
-import { IDType } from 'src/repositories/interfaces/Repository.js';
+import { IDType } from '../repositories/interfaces/Repository.js';
 import { createAxiosInstance } from './axios.js';
 import { PaymobIntentionResponse } from './interfaces/IpaymobResponses.js';
+import { logger } from '../libs/winston.js';
 export class PaymobProvider implements IPaymentProvider {
   private cachedAuthToken: string | null = null;
   private authTokenExpiresAt: number = 0;
@@ -29,7 +30,7 @@ export class PaymobProvider implements IPaymentProvider {
   verifyWebhookSignature(payload: string, hmacHeader: string): boolean {
     const secret = environment.paymob.hmacSecret;
     if (!secret) {
-      console.warn('PAYMOB_HMAC_SECRET is not configured');
+      logger.warn('PAYMOB_HMAC_SECRET is not configured');
       return false;
     }
     try {
@@ -78,7 +79,9 @@ export class PaymobProvider implements IPaymentProvider {
 
       return crypto.timingSafeEqual(computedBuf, receivedBuf);
     } catch (err) {
-      console.error('Error verifying payload HMAC:', err);
+      logger.error('Error verifying payload HMAC', {
+        error: err instanceof Error ? err.message : err,
+      });
       return false;
     }
   }
@@ -100,7 +103,7 @@ export class PaymobProvider implements IPaymentProvider {
 
       return { success: true, refundId: String(response.data.id) };
     } catch (err: any) {
-      console.error('Paymob refund error:', err.response?.data || err.message);
+      logger.error('Paymob refund error', { error: err.response?.data || err.message });
       return { success: false, error: err.response?.data?.message || err.message };
     }
   }

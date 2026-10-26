@@ -1,15 +1,22 @@
 import { PrismaClient, Prisma } from '../../../generated/prisma/client.js';
 import { Repository, TransactionClient } from '../Repository.js';
 import { IWebhookEventRepository } from '../../interfaces/financial/WebhookEventRepository.js';
-import { WebhookEvent, WebhookEventCreateInput, WebhookEventStatus } from '../../../domain/financial/payment.entity.js';
-import { IDType } from 'src/repositories/interfaces/Repository.js';
+import {
+  WebhookEvent,
+  WebhookEventCreateInput,
+  WebhookEventStatus,
+} from '../../../domain/financial/payment.entity.js';
+import { IDType } from '../../interfaces/Repository.js';
 
 export class WebhookEventRepository extends Repository implements IWebhookEventRepository {
   constructor(prisma: PrismaClient) {
     super(prisma);
   }
 
-  async create(data: WebhookEventCreateInput, tx?: TransactionClient):Promise<{created : boolean ,event :WebhookEvent}> {
+  async create(
+    data: WebhookEventCreateInput,
+    tx?: TransactionClient
+  ): Promise<{ created: boolean; event: WebhookEvent }> {
     const client = tx || this.prismaClient;
     try {
       const event = await client.webhookEvent.create({
@@ -20,17 +27,17 @@ export class WebhookEventRepository extends Repository implements IWebhookEventR
           status: data.status,
           rawPayload: data.rawPayload as object,
           processedAt: data.processedAt,
-          failureReason: data.failureReason
+          failureReason: data.failureReason,
         },
       });
-      return { created: true, event: event  };
+      return { created: true, event: event };
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         const existing = await client.webhookEvent.findUnique({
           where: { providerEventId: data.providerEventId },
         });
         if (existing) {
-          return { created: false, event: existing  };
+          return { created: false, event: existing };
         }
       }
       throw error;
@@ -44,7 +51,16 @@ export class WebhookEventRepository extends Repository implements IWebhookEventR
     return event ? (event as unknown as WebhookEvent) : null;
   }
 
-  async updateStatus(id: string, status: WebhookEventStatus, tx?: TransactionClient): Promise<WebhookEvent> {
+  async findById(id: string): Promise<WebhookEvent | null> {
+    const event = await this.prismaClient.webhookEvent.findUnique({ where: { id } });
+    return event ? (event as unknown as WebhookEvent) : null;
+  }
+
+  async updateStatus(
+    id: string,
+    status: WebhookEventStatus,
+    tx?: TransactionClient
+  ): Promise<WebhookEvent> {
     const client = tx || this.prismaClient;
     const event = await client.webhookEvent.update({
       where: { id },
@@ -52,12 +68,12 @@ export class WebhookEventRepository extends Repository implements IWebhookEventR
     });
     return event as unknown as WebhookEvent;
   }
-  async update(id: IDType, data: any, tx?: TransactionClient):Promise<WebhookEvent> {
+  async update(id: IDType, data: any, tx?: TransactionClient): Promise<WebhookEvent> {
     const client = tx || this.prismaClient;
     const event = await client.webhookEvent.update({
       where: { id },
       data: data,
     });
-    return event 
+    return event;
   }
 }

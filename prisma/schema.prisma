@@ -1034,6 +1034,7 @@ enum WebhookEventStatus {
   PROCESSED
   FAILED
   SKIPPED
+  DUPLICATE
 }
 
 enum PayoutMethodType {

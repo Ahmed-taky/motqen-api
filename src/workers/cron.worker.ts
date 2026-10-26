@@ -3,6 +3,7 @@ import { Worker } from 'bullmq';
 import { connection } from '../queue/connection.js';
 import { runOrderTimeout } from '../cron/order-timeout.cron.js';
 import { runNotificationRetry } from '../cron/notification-retry.cron.js';
+import { runWebhookRecovery } from '../cron/webhook-recovery.cron.js';
 import { logger } from '../libs/winston.js';
 
 export const cronWorker = new Worker(
@@ -18,6 +19,9 @@ export const cronWorker = new Worker(
       case 'notification-retry':
         await runNotificationRetry();
         break;
+      case 'webhook-recovery':
+        await runWebhookRecovery();
+        break;
       default:
         logger.warn('[cron-worker] Unknown job name — skipping', { jobId: job.id, name: job.name });
     }
@@ -31,7 +35,7 @@ export const cronWorker = new Worker(
   {
     connection,
     concurrency: 1, // crons must not overlap each other within this worker
-  },
+  }
 );
 
 cronWorker.on('failed', (job, err) => {

@@ -12,12 +12,16 @@ export type WebhookEvent = {
   rawPayload: unknown;
   processedAt: Date | null;
   createdAt: Date;
+  failureReason?: string | null;
 };
 
-export type WebhookEventCreateInput = Omit<WebhookEvent, 'id' | 'processedAt' | 'createdAt' | 'status'> & {
+export type WebhookEventCreateInput = Omit<
+  WebhookEvent,
+  'id' | 'processedAt' | 'createdAt' | 'status'
+> & {
   status?: WebhookEventStatus;
   processedAt?: Date | null;
-  failureReason?: string
+  failureReason?: string;
 };
 
 export type Payment = {

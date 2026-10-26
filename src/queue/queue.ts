@@ -22,6 +22,18 @@ export const notificationQueue = new Queue<NotificationJob>('notifications', {
   },
 });
 
+export type WebhookJob = { webhookEventId: string };
+
+export const webhookQueue = new Queue<WebhookJob>('webhooks', {
+  connection,
+  defaultJobOptions: {
+    attempts: 8,
+    backoff: { type: 'exponential', delay: 5000 },
+    removeOnComplete: 1000,
+    removeOnFail: 5000,
+  },
+});
+
 export type ContentDetectionJob = { messageId: string };
 
 export const contentdetection = new Queue<ContentDetectionJob>('contentdetection', {

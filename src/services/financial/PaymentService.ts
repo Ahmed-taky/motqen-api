@@ -23,6 +23,7 @@ import {
 } from '../../errors/WebHookError.js';
 import emitter from '../../socket/socket-emitter.js';
 import { notificationService } from '../../state.js';
+import { logger } from '../../libs/winston.js';
 
 type WebhookStep = 'VALIDATION' | 'TX_ATTEMPT' | 'TX_PAYMENT' | 'TX_ORDER_STATUS' | 'TX_EFFECTS';
 
@@ -73,11 +74,21 @@ export class PaymentService {
           })
           .catch(() => {});
 
+        const refundDone = await this.prisma.activityLog.findFirst({
+          where: {
+            actionType: 'DUPLICATE_PAYMENT_REFUND_DONE',
+            entityType: 'WebhookEvent',
+            entityId: ctx.providerEventId!,
+          },
+          select: { id: true },
+        });
+        if (refundDone) return { status: 'refunded_duplicate' };
+
         await logActivity(this.prisma, {
           actorId: 'SYSTEM',
-          actionType: 'DUPLICATE_PAYMENT_DETECTED',
-          entityType: 'Order',
-          entityId: ctx.orderId!,
+          actionType: 'DUPLICATE_PAYMENT_REFUND_REQUESTED',
+          entityType: 'WebhookEvent',
+          entityId: ctx.providerEventId!,
           metadata: { amount: ctx.amountBigInt?.toString(), providerEventId: ctx.providerEventId },
         });
 
@@ -85,10 +96,25 @@ export class PaymentService {
           ctx.providerEventId!,
           Number(ctx.amountBigInt)
         );
-        console.log(
-          `Refund initiated for duplicate payment on order ${ctx.orderId}:`,
-          refundResult
-        );
+        if (!refundResult.success) {
+          throw new WebhookProcessingError(
+            'REFUND_FAILED',
+            ctx,
+            `Failed to initiate duplicate-payment refund: ${refundResult.error ?? 'unknown error'}`
+          );
+        }
+        await logActivity(this.prisma, {
+          actorId: 'SYSTEM',
+          actionType: 'DUPLICATE_PAYMENT_REFUND_DONE',
+          entityType: 'WebhookEvent',
+          entityId: ctx.providerEventId!,
+          metadata: { refundId: refundResult.refundId, providerEventId: ctx.providerEventId },
+        });
+        logger.info('Refund initiated for duplicate payment', {
+          orderId: ctx.orderId,
+          providerEventId: ctx.providerEventId,
+          refundId: refundResult.refundId,
+        });
         return { status: 'refunded_duplicate' };
       }
 
@@ -108,7 +134,7 @@ export class PaymentService {
 
     // Unexpected P2002 — race condition
     if (e.code === 'P2002') {
-      console.error('Unexpected P2002 outside duplicate payment check', ctx);
+      logger.error('Unexpected P2002 outside duplicate payment check', { ctx });
       throw e;
     }
 
@@ -140,8 +166,11 @@ export class PaymentService {
       SELECT id, "orderStatus" FROM orders WHERE id = ${ctx.orderId} FOR UPDATE
     `;
 
-      const allowedStatuses = ['PRICE_AGREED'];
-      if (!allowedStatuses.includes(lockedOrder.orderStatus)) {
+      if (!lockedOrder) {
+        throw new WebhookProcessingError('ORDER_NOT_FOUND', ctx);
+      }
+
+      if (lockedOrder.orderStatus !== 'PRICE_AGREED') {
         throw new WebhookProcessingError('UNALLOCATED_FUNDS', ctx);
       }
 
@@ -154,7 +183,7 @@ export class PaymentService {
         if (lockedPayment.externalReferenceId === ctx.providerEventId) {
           throw new WebhookProcessingError('DUPLICATE_WEBHOOK', ctx);
         }
-        throw new WebhookProcessingError('UNALLOCATED_FUNDS', ctx);
+        throw new WebhookProcessingError('DUPLICATE_PAYMENT', ctx);
       }
 
       // ── Payment ────────────────────────────────────────────
@@ -265,10 +294,12 @@ export class PaymentService {
       select: { title: true },
     });
 
-    notificationService.notify(ctx.userId, {
-      type: 'PAYMENT_RECEIVED',
-      ctx: { orderId: ctx.orderId, orderTitle: order?.title || '' },
-    }).catch(() => {});
+    notificationService
+      .notify(ctx.userId, {
+        type: 'PAYMENT_RECEIVED',
+        ctx: { orderId: ctx.orderId, orderTitle: order?.title || '' },
+      })
+      .catch(() => {});
   }
 
   async processWebhook(rawPayload: PaymobWebhookPayload, eventID: string) {
@@ -306,8 +337,6 @@ export class PaymentService {
       if (intention.orderId !== ctx.orderId) {
         throw new WebhookValidationError('ORDER_REFERENCE_MISMATCH', ctx);
       }
-      if (intention.isPaid) throw new WebhookProcessingError('UNALLOCATED_FUNDS', ctx);
-
       const order = intention.order;
       if (!order) throw new WebhookValidationError('ORDER_NOT_FOUND', ctx);
 
@@ -315,8 +344,18 @@ export class PaymentService {
       if (!ctx.userId) throw new WebhookValidationError('USER_ORDER_MISMATCH', ctx);
 
       // ── Status check ───────────────────────────────────────
-      const allowedStatuses = 'PRICE_AGREED';
-      if (!(allowedStatuses == order.orderStatus)) {
+      if (order.orderStatus === 'PAID' || intention.isPaid) {
+        const existingPayment = await this.prisma.payment.findUnique({
+          where: { orderId: ctx.orderId },
+          select: { externalReferenceId: true },
+        });
+        if (existingPayment && existingPayment.externalReferenceId !== ctx.providerEventId) {
+          throw new WebhookProcessingError('DUPLICATE_PAYMENT', ctx);
+        }
+        throw new WebhookProcessingError('DUPLICATE_WEBHOOK', ctx);
+      }
+
+      if (order.orderStatus !== 'PRICE_AGREED') {
         throw new WebhookProcessingError('UNALLOCATED_FUNDS', ctx);
       }
 
@@ -370,6 +409,11 @@ export class PaymentService {
             await this.txCreatePayment(ctx, obj);
           }
         }
+      } else {
+        await this.webhookEventRepo.update(ctx.webhookEventId, {
+          status: 'PROCESSED',
+          processedAt: new Date(),
+        });
       }
 
       // ── TX 3: Side effects ─────────────────────────────────
@@ -380,8 +424,7 @@ export class PaymentService {
 
       return { status: 'processed' };
     } catch (e: any) {
-      await this.handleWebhookError(e, ctx);
-      throw e;
+      return await this.handleWebhookError(e, ctx);
     }
   }
 
@@ -398,7 +441,7 @@ export class PaymentService {
 
     if (order.orderStatus !== 'PRICE_AGREED') throw new AppError('order not in ordered state', 400);
 
-    const amountCents = Math.round((order.finalPrice ) * 100);
+    const amountCents = Math.round(order.finalPrice * 100);
 
     const billingData = {
       first_name: order.clientProfile.user.firstName,

@@ -7,9 +7,10 @@ import { logger } from './libs/winston.js';
 import { initSocketServer } from './socket/socketManager.js';
 import { connectWhatsApp } from './providers/whatsapp.js';
 import { notificationWorker } from './workers/notifications.worker.js';
-import { notificationQueue, cronQueue, contentdetection } from './queue/queue.js';
+import { notificationQueue, cronQueue, contentdetection, webhookQueue } from './queue/queue.js';
 import { cronWorker } from './workers/cron.worker.js';
 import { contentDetectionWorker } from './workers/contentDetection.js';
+import { webhookWorker } from './workers/webhook.worker.js';
 import { registerCronJobs } from './cron/scheduler.js';
 const startServer = async () => {
   try {
@@ -26,6 +27,7 @@ const startServer = async () => {
     // Start the BullMQ notification worker in-process (no separate process yet)
     logger.info('✅ Notification worker started');
     logger.info('✅ Content detection worker started');
+    logger.info('✅ Webhook worker started');
 
     // Cron housekeeping moved to BullMQ job schedulers (replaces setInterval crons)
     await registerCronJobs().catch((error) => {
@@ -54,8 +56,10 @@ const shutdown = async (signal: string): Promise<void> => {
     await cronWorker.close();
     await notificationWorker.close();
     await contentDetectionWorker.close();
+    await webhookWorker.close();
     await notificationQueue.close();
     await contentdetection.close();
+    await webhookQueue.close();
     await cronQueue.close();
   } catch (error) {
     logger.error('❌ Error during shutdown', error);

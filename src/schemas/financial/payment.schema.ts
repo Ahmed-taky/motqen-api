@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z } from 'zod';
 
 // ── الـfields اللي بنستخدمها فعلاً ──────────────────────────────
 // obj.id              → providerEventId (TX1)
@@ -14,29 +14,25 @@ export const paymobWebhookSchema = z.object({
   type: z.string(),
 
   obj: z.object({
-
-    id: z
-      .union([z.string(), z.number()])
-      .transform(String),
+    id: z.union([z.string(), z.number()]).transform(String),
 
     success: z.boolean(),
 
-    amount_cents: z
-      .union([z.number(), z.string()])
-      .transform((v) => {
-        const n = Number(v);
-        if (!Number.isInteger(n) || n <= 0)
-          throw new Error('amount_cents must be a positive integer');
-        return n;
-      }),
+    is_refunded: z.boolean().optional(),
+    is_voided: z.boolean().optional(),
+
+    amount_cents: z.union([z.number(), z.string()]).transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n <= 0)
+        throw new Error('amount_cents must be a positive integer');
+      return n;
+    }),
 
     currency: z.string().optional().default('EGP'),
 
     order: z.object({
-      id: z
-        .union([z.string(), z.number()])
-        .transform(String),
-      merchant_order_id: z   // ✅ هنا مش في obj مباشرة
+      id: z.union([z.string(), z.number()]).transform(String),
+      merchant_order_id: z // ✅ هنا مش في obj مباشرة
         .string()
         .min(1),
     }),
@@ -56,7 +52,7 @@ export const paymobWebhookSchema = z.object({
         pan: z.string().optional(),
       })
       .optional(),
-    
+
     metadata: z.object().optional(),
   }),
 });

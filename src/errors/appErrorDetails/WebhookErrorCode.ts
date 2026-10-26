@@ -8,8 +8,9 @@ export type WebhookErrorCode =
   | 'USER_ORDER_MISMATCH'
   | 'AMOUNT_MISMATCH'
   | 'NO_FEE_RULE'
-  | 'DUPLICATE_WEBHOOK'    // 
-  | 'DUPLICATE_PAYMENT'  // 
+  | 'DUPLICATE_WEBHOOK' //
+  | 'DUPLICATE_PAYMENT' //
+  | 'REFUND_FAILED'
   | 'UNALLOCATED_FUNDS'
   | 'MISSING_USER_ID';
 
@@ -26,10 +27,8 @@ export const NON_RETRYABLE_CODES = new Set<WebhookErrorCode>([
   'UNALLOCATED_FUNDS',
   'MISSING_USER_ID',
   'DUPLICATE_WEBHOOK',
-  'DUPLICATE_PAYMENT'
+  'DUPLICATE_PAYMENT',
 ]);
 
 // مشكلة مؤقتة — ممكن تتحل بـretry
-export const RETRYABLE_CODES = new Set<WebhookErrorCode>([
-  'NO_FEE_RULE',
-]);
+export const RETRYABLE_CODES = new Set<WebhookErrorCode>(['NO_FEE_RULE', 'REFUND_FAILED']);

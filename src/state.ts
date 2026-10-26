@@ -185,7 +185,7 @@ export const paymentService = new PaymentService(
   prisma
 );
 
-export const webhookController = new WebhookController(paymentService, paymobProvider);
+export const webhookController = new WebhookController(paymobProvider);
 
 import { PaymentController } from './controllers/financial/PaymentController.js';
 import { WebhookEventRepository } from './repositories/prisma/financial/WebhookEventRepository.js';

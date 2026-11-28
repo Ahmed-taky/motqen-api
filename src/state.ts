@@ -182,10 +182,11 @@ export const paymentService = new PaymentService(
   feeRuleRepository,
   workerBalanceRepository,
   paymobProvider,
-  prisma
+  prisma,
+  webhookQueue
 );
 
-export const webhookController = new WebhookController(paymobProvider);
+export const webhookController = new WebhookController(paymentService);
 
 import { PaymentController } from './controllers/financial/PaymentController.js';
 import { WebhookEventRepository } from './repositories/prisma/financial/WebhookEventRepository.js';
@@ -204,6 +205,7 @@ import { PayoutMethodRepository } from './repositories/prisma/financial/PayoutMe
 import { PayoutExecutionRepository } from './repositories/prisma/financial/PayoutExecutionRepository.js';
 import { PaymobProvider } from './providers/PaymobProvider.js';
 import { PaymentService } from './services/financial/PaymentService.js';
+import { webhookQueue } from './queue/queue.js';
 import { WebhookController } from './controllers/WebhookController.js';
 import { EscrowService } from './services/financial/EscrowService.js';
 import { EscrowController } from './controllers/financial/EscrowController.js';

@@ -11,3 +11,7 @@ allowBuilds:
 
 overrides:
   stack-trace: 0.0.10
+
+permissions:
+  dotenv:
+    skills: false

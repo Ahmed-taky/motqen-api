@@ -7,6 +7,8 @@ import ITransactionLogRepository from '../../repositories/interfaces/financial/T
 import IFeeRuleRepository from '../../repositories/interfaces/financial/FeeRuleRepository.js';
 import IWorkerBalanceRepository from '../../repositories/interfaces/financial/WorkerBalanceRepository.js';
 import { IPaymentProvider } from '../../providers/interfaces/IPaymentProvider.js';
+import type { Queue } from 'bullmq';
+import type { WebhookJob } from '../../queue/queue.js';
 
 import { calculateFee } from './helpers/feeCalculator.js';
 import { generateDeterministicKey } from './helpers/idempotencyHelper.js';
@@ -14,7 +16,10 @@ import { logActivity } from './helpers/activityLogger.js';
 import { IDType } from '../../repositories/interfaces/Repository.js';
 
 import AppError from '../../errors/AppError.js';
-import { PaymobWebhookPayload } from '../../schemas/financial/payment.schema.js';
+import {
+  PaymobWebhookPayload,
+  paymobWebhookSchema,
+} from '../../schemas/financial/payment.schema.js';
 import { FeeRule } from '../../domain/financial/feeRule.entity.js';
 import {
   AmountMismatchError,
@@ -26,6 +31,9 @@ import { notificationService } from '../../state.js';
 import { logger } from '../../libs/winston.js';
 
 type WebhookStep = 'VALIDATION' | 'TX_ATTEMPT' | 'TX_PAYMENT' | 'TX_ORDER_STATUS' | 'TX_EFFECTS';
+
+/** Result of the HTTP intake of a Paymob webhook — processing happens in the queue. */
+export type WebhookIntakeResult = 'ACCEPTED' | 'DUPLICATE' | 'INVALID_SHAPE' | 'SKIPPED';
 
 export interface WebhookContext {
   step: WebhookStep;
@@ -51,10 +59,14 @@ export class PaymentService {
     private readonly feeRuleRepo: IFeeRuleRepository,
     private readonly workerBalanceRepo: IWorkerBalanceRepository,
     private readonly paymentProvider: IPaymentProvider,
-    private readonly prisma: PrismaClient
+    private readonly prisma: PrismaClient,
+    private readonly webhookQueue: Queue<WebhookJob>
   ) {}
 
-  private async handleWebhookError(e: any, ctx: Partial<WebhookContext>) {
+  private async handleWebhookError(
+    e: unknown,
+    ctx: Partial<WebhookContext>
+  ): Promise<{ status: 'duplicate' | 'refunded_duplicate' | 'rejected'; reason?: string }> {
     if (e instanceof WebhookProcessingError) {
       if (e.code === 'DUPLICATE_WEBHOOK') {
         await this.webhookEventRepo
@@ -133,7 +145,7 @@ export class PaymentService {
     }
 
     // Unexpected P2002 — race condition
-    if (e.code === 'P2002') {
+    if (typeof e === 'object' && e !== null && 'code' in e && e.code === 'P2002') {
       logger.error('Unexpected P2002 outside duplicate payment check', { ctx });
       throw e;
     }
@@ -141,7 +153,10 @@ export class PaymentService {
     throw e;
   }
 
-  private async txRecordAttempt(ctx: WebhookContext, obj: any) {
+  private async txRecordAttempt(
+    ctx: WebhookContext,
+    obj: NonNullable<PaymobWebhookPayload['obj']>
+  ): Promise<void> {
     const attempt = await this.prisma.$transaction(async (tx) => {
       const attempt = await this.paymentAttemptRepo.create(
         {
@@ -159,7 +174,10 @@ export class PaymentService {
     });
     ctx.attemptId = attempt.id;
   }
-  private async txCreatePayment(ctx: WebhookContext, obj: any) {
+  private async txCreatePayment(
+    ctx: WebhookContext,
+    obj: NonNullable<PaymobWebhookPayload['obj']>
+  ): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
       // ── Pessimistic lock + double check inside tx ──────────
       const [lockedOrder] = await tx.$queryRaw<{ id: string; orderStatus: string }[]>`
@@ -194,7 +212,7 @@ export class PaymentService {
       );
       const { workerAmount, platformFee, feeRuleSnapshot } = calculateFee(
         ctx.amountBigInt,
-        ctx.feeRule as any
+        ctx.feeRule
       );
 
       const payment = await this.paymentRepo.create(
@@ -281,7 +299,7 @@ export class PaymentService {
     });
   }
 
-  private async txSideEffects(ctx: WebhookContext) {
+  private async txSideEffects(ctx: WebhookContext): Promise<void> {
     emitter.ToUser(ctx.userId, 'OrderPaid', {
       orderId: ctx.orderId,
       paymentId: ctx.paymentId,
@@ -302,7 +320,86 @@ export class PaymentService {
       .catch(() => {});
   }
 
-  async processWebhook(rawPayload: PaymobWebhookPayload, eventID: string) {
+  /**
+   * HTTP intake of a Paymob webhook: verifies the signature, records the event,
+   * ignores refunds/voids and enqueues processing. Lean — heavy work happens in the queue.
+   */
+  async receiveWebhook(
+    rawPayload: PaymobWebhookPayload,
+    hmacHeader: string
+  ): Promise<WebhookIntakeResult> {
+    const providerEventId = rawPayload?.obj?.id;
+    if (providerEventId === undefined || providerEventId === null) {
+      throw new AppError('Missing transaction id', 400);
+    }
+
+    const rawBody = JSON.stringify(rawPayload);
+    if (!this.paymentProvider.verifyWebhookSignature(rawBody, hmacHeader)) {
+      logger.warn('Rejected Paymob webhook with invalid HMAC', {
+        providerEventId: String(providerEventId),
+      });
+      throw new AppError('Unauthorized', 403);
+    }
+
+    const parsed = paymobWebhookSchema.safeParse(rawPayload);
+    const webhookEvent = await this.webhookEventRepo.create({
+      providerEventId: String(providerEventId),
+      provider: 'PAYMOB',
+      eventType: 'TRANSACTION',
+      status: parsed.success ? 'RECEIVED' : 'FAILED',
+      rawPayload,
+      failureReason: parsed.success ? undefined : 'INVALID_SHAPE',
+    });
+    const event = webhookEvent.event!;
+
+    if (!parsed.success) {
+      await this.webhookEventRepo.update(event.id, {
+        status: 'FAILED',
+        failureReason: 'INVALID_SHAPE',
+      });
+      return 'INVALID_SHAPE';
+    }
+
+    if (
+      !webhookEvent.created &&
+      (event.status === 'PROCESSED' || event.status === 'DUPLICATE' || event.status === 'SKIPPED')
+    ) {
+      return 'DUPLICATE';
+    }
+
+    if (parsed.data.obj.is_refunded === true || parsed.data.obj.is_voided === true) {
+      await this.webhookEventRepo.update(event.id, {
+        status: 'SKIPPED',
+        processedAt: new Date(),
+      });
+      logger.info('Ignored Paymob refund/void webhook', {
+        providerEventId: String(providerEventId),
+      });
+      return 'SKIPPED';
+    }
+
+    try {
+      await this.webhookQueue.add(
+        'process-webhook',
+        { webhookEventId: event.id },
+        { jobId: `wh_${event.id}` }
+      );
+    } catch (error) {
+      logger.error('Failed to enqueue Paymob webhook', {
+        webhookEventId: event.id,
+        providerEventId: String(providerEventId),
+        error: error instanceof Error ? error.message : error,
+      });
+      throw new AppError('Failed to queue webhook', 500);
+    }
+
+    return 'ACCEPTED';
+  }
+
+  async processWebhook(
+    rawPayload: PaymobWebhookPayload,
+    eventID: string
+  ): Promise<{ status: 'processed' | 'duplicate' | 'refunded_duplicate' | 'rejected'; reason?: string }> {
     const ctx: WebhookContext = {} as any;
 
     try {

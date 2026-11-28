@@ -151,7 +151,7 @@ export class PaymobProvider implements IPaymentProvider {
             last_name: orderInfo.lastName || 'zain',
             street: 'dumy',
             building: 'dumy',
-            phone_number: orderInfo.phone || '+201112385149',
+            phone_number: orderInfo.phone || '+201111111111',
             city: 'dumy',
             country: 'EG',
             email: orderInfo.email || 'test@example.com',

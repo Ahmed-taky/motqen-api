@@ -2,7 +2,10 @@ import AppError from '../../errors/AppError.js';
 import IWorkerProfileRepository from '../interfaces/WorkerRepository.js';
 import { handlePrismaError, Repository } from './Repository.js';
 import { IDType } from '../interfaces/Repository.js';
-import { SpecializationsTree, SpecializationsWithSubSpecializations } from '../../domain/specialization.entity.js';
+import {
+  SpecializationsTree,
+  SpecializationsWithSubSpecializations,
+} from '../../domain/specialization.entity.js';
 import { isEmptyFilter } from './utils.js';
 import {
   WorkerOrdersStatistics,
@@ -13,20 +16,28 @@ import {
   WorkerProfileVerification,
   WorkerProfileVerificationCreateInput,
 } from '../../domain/workerProfile.entity.js';
-import { Day, DayWorkingHours, DayWorkingHoursCreateInput, DayWorkingHoursReturn } from '../../domain/workingHours.entity.js';
+import {
+  Day,
+  DayWorkingHours,
+  DayWorkingHoursCreateInput,
+  DayWorkingHoursReturn,
+} from '../../domain/workingHours.entity.js';
 import { handlePagination, handleSort } from '../../utils/handleFilteration.js';
 import { PaginationOptions, PaginatedResultMeta, SortOptions } from '../../types/query.js';
 import { Prisma, PrismaClient } from 'src/generated/prisma/client.js';
-import { ExploreWorkerPublicDetail, } from '../../types/exploreWorker.js';
+import { ExploreWorkerPublicDetail } from '../../types/exploreWorker.js';
 import { Government, GovernmentFilter } from 'src/domain/government.entity.js';
 import { convertDayNumberToEnum } from 'src/utils/dayNumberToEnum.js';
 
-type SpecializationsWithSubSpecializationsPrisma = Prisma.SpecializationGetPayload<{ include: { subSpecializations: true } }>;
+type SpecializationsWithSubSpecializationsPrisma = Prisma.SpecializationGetPayload<{
+  include: { subSpecializations: true };
+}>;
 type DayWorkingHoursPrisma = Prisma.DayWorkingHoursGetPayload<{}>;
 
 export default class WorkerProfileRepository
   extends Repository
-  implements IWorkerProfileRepository {
+  implements IWorkerProfileRepository
+{
   constructor(
     prisma: PrismaClient | import('src/generated/prisma/client.js').Prisma.TransactionClient
   ) {
@@ -70,8 +81,10 @@ export default class WorkerProfileRepository
     };
   }
 
-  private toDomainSpecializationsWithSubSpecializations(records: SpecializationsWithSubSpecializationsPrisma[]): SpecializationsWithSubSpecializations {
-    return records.map(record => ({
+  private toDomainSpecializationsWithSubSpecializations(
+    records: SpecializationsWithSubSpecializationsPrisma[]
+  ): SpecializationsWithSubSpecializations {
+    return records.map((record) => ({
       id: record.id,
 
       name: record.name,
@@ -183,7 +196,7 @@ WHERE "workerProfileId" = ${workerProfileId};`);
           include: {
             portfolio: {
               include: {
-                take: 1,
+                take: 1;
                 projectImages: true;
               };
             };
@@ -199,9 +212,9 @@ WHERE "workerProfileId" = ${workerProfileId};`);
           };
         };
       };
-    }>, ratedOrdersCount: number
+    }>,
+    ratedOrdersCount: number
   ): ExploreWorkerPublicDetail {
-
     const mainLocation = row.locations?.[0];
 
     return {
@@ -241,9 +254,9 @@ WHERE "workerProfileId" = ${workerProfileId};`);
         ratingCount: ratedOrdersCount,
       },
       portfolio: {
-        id: row.workerProfile?.portfolio?.id ?? "",
-        mainImage: row.workerProfile?.portfolio?.projectImages?.[0]?.imageUrl ?? "",
-      }
+        id: row.workerProfile?.portfolio?.id ?? '',
+        mainImage: row.workerProfile?.portfolio?.projectImages?.[0]?.imageUrl ?? '',
+      },
     };
   }
 
@@ -307,10 +320,9 @@ WHERE "workerProfileId" = ${workerProfileId};`);
         where: workerProfileFilter,
         select: { id: true },
       });
-      const ultimateFilter = !isEmptyFilter(governmentFilter) ?
-        { AND: [{ workers: { some: { id: profile.id } } }, governmentFilter] } :
-        { workers: { some: { id: profile.id } } };
-
+      const ultimateFilter = !isEmptyFilter(governmentFilter)
+        ? { AND: [{ workers: { some: { id: profile.id } } }, governmentFilter] }
+        : { workers: { some: { id: profile.id } } };
 
       if (!profile) {
         return {
@@ -324,7 +336,6 @@ WHERE "workerProfileId" = ${workerProfileId};`);
           hasPrev: false,
         };
       }
-
 
       console.log(ultimateFilter);
       const total = await this.prismaClient.government.count({
@@ -376,18 +387,16 @@ WHERE "workerProfileId" = ${workerProfileId};`);
     }
   }
 
-  async findDaysWorkingHoursByUserId({
-    userId,
-  }: {
-    userId: IDType;
-  }): Promise<DayWorkingHours[]> {
+  async findDaysWorkingHoursByUserId({ userId }: { userId: IDType }): Promise<DayWorkingHours[]> {
     try {
       const workerProfile = await this.prismaClient.workerProfile.findFirst({
         where: { userId },
         include: { daysWorkingHours: true },
       });
 
-      return workerProfile.daysWorkingHours.map(dayWorkingHours => this.toDomainDayWorkingHours(dayWorkingHours));
+      return workerProfile.daysWorkingHours.map((dayWorkingHours) =>
+        this.toDomainDayWorkingHours(dayWorkingHours)
+      );
     } catch (error: unknown) {
       throw handlePrismaError(error as Error, 'findWorkingHoursByUserId');
     }
@@ -406,7 +415,7 @@ WHERE "workerProfileId" = ${workerProfileId};`);
             include: {
               subSpecialization: true,
               specialization: true,
-            }
+            },
           },
         },
       });
@@ -429,7 +438,9 @@ WHERE "workerProfileId" = ${workerProfileId};`);
             createdAt: specialization.specialization.createdAt,
           });
         }
-        treeMap.get(specialization.specializationId)!.subSpecializations.push(specialization.subSpecialization);
+        treeMap
+          .get(specialization.specializationId)!
+          .subSpecializations.push(specialization.subSpecialization);
       }
 
       return this.toDomainSpecializationsWithSubSpecializations(Array.from(treeMap.values()));
@@ -437,7 +448,6 @@ WHERE "workerProfileId" = ${workerProfileId};`);
       throw handlePrismaError(error as Error, 'findSpecializations');
     }
   }
-
 
   async findSpecializations({
     mainSpecializationIds,
@@ -1089,7 +1099,7 @@ WHERE worker_profiles.id = ${workerProfileId};
 `;
   }
 
-  async increaseCompletedOrders({ workerProfileId }: { workerProfileId: IDType, }): Promise<void> {
+  async increaseCompletedOrders({ workerProfileId }: { workerProfileId: IDType }): Promise<void> {
     await this.prismaClient.$executeRaw`
 UPDATE worker_profiles
 SET
@@ -1149,8 +1159,9 @@ WHERE worker_profiles.id = ${workerProfileId};
         const newDays = requestedDays.filter((day) => !currentDays.includes(day));
         const newDaysWorkingHours = daysWorkingHours.filter((dwh) => newDays.includes(dwh.day));
 
-
-        const creationData = newDaysWorkingHours.map((dwh) => { return { workerProfileId, ...dwh }; });
+        const creationData = newDaysWorkingHours.map((dwh) => {
+          return { workerProfileId, ...dwh };
+        });
         await tx.dayWorkingHours.createMany({ data: creationData });
 
         return creationData;
@@ -1163,10 +1174,7 @@ WHERE worker_profiles.id = ${workerProfileId};
     }
   }
 
-  async removeDaysWorkingHours(params: {
-    workerProfileId: string;
-    days: Day[];
-  }): Promise<void> {
+  async removeDaysWorkingHours(params: { workerProfileId: string; days: Day[] }): Promise<void> {
     try {
       const { workerProfileId, days } = params;
       await this.prismaClient.$transaction(async (tx) => {
@@ -1175,7 +1183,7 @@ WHERE worker_profiles.id = ${workerProfileId};
           where: { workerProfileId },
         });
 
-        const currentDays = currentDaysWorkingHours.map(daysWorkingHours => daysWorkingHours.day);
+        const currentDays = currentDaysWorkingHours.map((daysWorkingHours) => daysWorkingHours.day);
 
         // Identify which days are being removed from availability
         const removedDays = currentDays.filter((day) => days.includes(day));
@@ -1269,7 +1277,7 @@ WHERE worker_profiles.id = ${workerProfileId};
     try {
       return await this.prismaClient.$transaction(async (tx) => {
         const currentCount = await tx.projectImage.count({
-          where: { portfolioId: params.portfolioId as string }
+          where: { portfolioId: params.portfolioId as string },
         });
         if (currentCount + params.imageUrls.length > 10) {
           throw new Error('LIMIT_EXCEEDED');
@@ -1307,7 +1315,10 @@ WHERE worker_profiles.id = ${workerProfileId};
         include: { portfolio: true },
       });
       if (!image) return null;
-      return { ...image, portfolio: { ...image.portfolio, description: image.portfolio.description || '' } };
+      return {
+        ...image,
+        portfolio: { ...image.portfolio, description: image.portfolio.description || '' },
+      };
     } catch (error) {
       throw handlePrismaError(error as Error, 'findPortfolioImage');
     }

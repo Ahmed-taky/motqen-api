@@ -7,6 +7,7 @@
 ## Table of Contents
 
 - [What Is Motqen?](#what-is-motqen)
+- [My Role in This Project](#my-role-in-this-project)
 - [Tech Stack](#tech-stack)
 - [Architecture Overview](#architecture-overview)
 - [Directory Structure](#directory-structure)
@@ -51,6 +52,90 @@ Motqen (مُتقِن — "Masterful" in Arabic) is a home-services marketplace f
 | **Worker Payouts** | Bank / InstaPay / Mobile Wallet withdrawals |
 | **Reporting System** | Users report orders, messages, or profiles |
 | **Geographic Hierarchy** | Governorates → Cities → Locations with PostGIS |
+
+---
+
+## My Role in This Project
+
+Motqen was a university graduation project: a small team of us built the backend, and it was never deployed to production. This section covers only the parts I built myself. Everything else in the repository is my teammates' work, listed at the end so the line is clear.
+
+### OTP rate limiting
+
+Login is phone-number based: a one-time code goes out over SMS or WhatsApp. I built the throttling layer in front of it, on Redis.
+
+- **Escalating cooldown per phone and per delivery channel.** The wait after each request grows inside a 24-hour window: 30 s, 30 s, 60 s, 5 min, 15 min, 1 h, then 24 h. Counters are keyed by phone plus channel, so exhausting SMS doesn't lock WhatsApp.
+- **A per-device cooldown on top of the per-phone one**, so rotating phone numbers from one device doesn't reset the ladder.
+- **Atomic updates.** The attempt counter and its cooldown are written in one Redis call, so two concurrent requests can't both slip past the limit.
+- **Readable refusals.** A blocked request returns HTTP 429 with the exact `retryAfter` in seconds, so the client can show a countdown instead of a generic error.
+- **Verification attempts are capped separately**: five wrong codes and the user has to request a new one. A successful verification clears both counters.
+
+Files: `src/services/RateLimitService.ts`, `src/cache/redis/RateLimitCache.ts`
+
+### Real-time chat and presence
+
+I built the chat layer end to end: connection, rooms, message delivery, presence, typing and read state.
+
+**Connection.** Socket.IO shares the HTTP port. The handshake authenticates the access JWT, loads the user's state from the Redis cache and rejects any account that isn't active. A Redis adapter is attached to the server, so events still reach a user when the API runs on more than one node.
+
+**Rooms and fan-out.** Every user joins `user:{id}`, and anything addressed to that room reaches all of the user's live connections. Services never touch `socket.io` directly: they emit through a thin injected emitter, which keeps the business layer testable and out of the transport.
+
+**Messages.** Only text and order references are allowed. A send checks conversation membership (participants cached in Redis for 24 hours with a database fallback), trims, rejects empty, caps at 2000 characters, and then writes in a single transaction that increments the conversation's `messageCounter` and inserts the message. Because the counter and the insert commit together, every message gets a monotonic `messageNumber`, and the unread count is `messageCounter - lastRead` instead of a flag per message. Read and delivered acknowledgements only move those pointers forward (`GREATEST`), so out-of-order events can't rewind them, and each ack is echoed to the other side.
+
+**Presence.** Redis only: `sockets:{userId}` holds the live socket with a 5-minute TTL that a heartbeat refreshes, so a dead connection goes offline on its own instead of waiting for a clean disconnect. On connect and disconnect the `isOnline` flag and the partner-facing events fire only on a real transition, and on reconnect the server tells the client which conversations hold messages it never received.
+
+**Typing and open chats.** `enter_chat` / `leave_chat` record who has which conversation open, so a typing indicator only reaches someone actually looking at that chat, and it expires by itself after 5 seconds.
+
+**Abuse control.** Per-user, per-event socket rate limiting (30 messages and 20 read receipts per minute) that answers with `{ ok: false, retryAfter }` instead of dropping the packet silently.
+
+**Contact-info detection.** A background step scans outgoing messages for phone numbers and links and records them as flagged messages for review. It never blocks or slows the send, and a failure there can't break message delivery.
+
+Files: `src/socket/*`, `src/services/ChatService.ts`, `src/services/PresenceService.ts`, `src/services/ContactDetectionService.ts`, `src/cache/redis/ChatPresenceCache.ts`, `src/middlewares/socketMiddleware.ts`, `src/middlewares/rateLimitMiddleware.ts`
+
+### Payments: create-payment and the Paymob webhook
+
+Checkout runs through Paymob. I wrote both sides of it.
+
+**Create payment.** `GET /payments/:orderId/iframe` is authenticated, limited to the order's client, and refuses any order that isn't in `PRICE_AGREED`. It builds a unique `specialReference` for the attempt, records the payment intention before calling Paymob so a webhook that arrives early can still be matched, and returns the unified-checkout URL. The session expires after 30 minutes, and the redirect deep-links back into the app.
+
+**Webhook.** `POST /webhooks/paymob` is public but signature-verified: HMAC-SHA512 over the 20 fields Paymob signs, compared in constant time, 403 on mismatch.
+
+Three ideas carry the rest:
+
+1. **Inbox first.** Every delivery is inserted into `WebhookEvent` with its raw payload and a status (`RECEIVED`, `PROCESSED`, `FAILED`) before any processing starts.
+2. **Idempotency by unique key.** `providerEventId` is unique, so a Paymob retry collides with the existing row: `PROCESSED` answers "duplicated" and stops, while `RECEIVED` or `FAILED` means an earlier attempt died halfway and processing resumes on the same event.
+3. **Fast ack.** The 200 goes out before processing, so Paymob is never kept waiting, and the stored row is what recovers a crash. Failures that retrying can't fix (bad reference, amount mismatch, duplicate payment) also answer 200 so Paymob stops retrying; only genuinely transient ones are left to retry.
+
+**Processing.** Amounts are compared in piasters with `BigInt`, and one transaction does the money work: a `SELECT ... FOR UPDATE` lock on the order, a re-check of its state, a `Payment` row with a deterministic idempotency key, an `EscrowHold` split into the platform fee and the worker's share from the active `FeeRule` (with a snapshot of the rule frozen on the hold and an assertion that the parts add up), a ledger entry, the intention marked paid, the order moved to `PAID` and `WAITING_FOR_WORK`, and the webhook event marked `PROCESSED`. Every attempt, failed ones included, is kept in `PaymentAttempt` with Paymob's response code. A second real payment on an order that is already paid is refunded automatically through Paymob rather than swallowed.
+
+Files: `src/routes/v1/payments.ts`, `src/routes/v1/webhooks.ts`, `src/controllers/financial/PaymentController.ts`, `src/controllers/WebhookController.ts`, `src/services/financial/PaymentService.ts`, `src/providers/PaymobProvider.ts`
+
+### Notification queues and scheduled work
+
+Push notifications are asynchronous from end to end.
+
+- **Queue.** `notify()` writes the notification row unsent, drops the cached unread count and enqueues a BullMQ job with a deterministic id, so the same notification can't be queued twice. The enqueue isn't awaited: a Redis hiccup slows notifications, it doesn't fail the order or message that triggered them.
+- **Worker.** Five attempts with exponential backoff starting at 3 seconds, concurrency 20, and an idempotent body: if the row is gone or already sent, the job exits. Delivery is one FCM multicast to all of the user's live sessions; on success the row is marked sent, and tokens Firebase rejects as unregistered are cleaned up.
+- **Scheduler.** The retry sweep is a BullMQ job scheduler registered under a fixed id, so restarts upsert it instead of stacking duplicates. Every 10 minutes it re-drives unsent rows between 15 minutes and 24 hours old in batches of 100, with the cron worker at concurrency 1 so two sweeps can never overlap. It replaced the in-process `setInterval` cron.
+- **Read side.** Cursor pagination, and an unread counter cached in Redis (5-minute TTL, capped at 20) derived from `lastNotificationReadAt`, so "mark all read" is one timestamp write and a cache delete rather than an update per row.
+- **Topics.** Users are subscribed to FCM topics (`all`, plus `workers` or `clients`, plus one per governorate a worker covers) for broadcasts that don't need a stored row.
+
+Files: `src/queue/*`, `src/workers/*`, `src/cron/*`, `src/services/NotificationService.ts`
+
+### Explore / worker search
+
+The public worker search: filters for specialisation, governorate, availability and urgent jobs, a PostGIS proximity filter, and sorting by nearest, by rating, or by a blended score that caps completed-job counts so one heavy user can't dominate the list. Pagination is offset-based with no `COUNT(*)` query. Files: `src/repositories/prisma/WorkerRepository.ts` (`searchWorkers`), `src/controllers/WorkerController.ts`.
+
+### What my teammates built
+
+To keep the scope honest: the orders domain (order lifecycle and state machine, proposals, negotiation, scheduling), the authentication middlewares and device verification, the shared helpers, the OpenAPI documentation and the test suite are my teammates' work. I read parts of them, but they aren't mine to describe.
+
+### Known limitations
+
+- **Presence is single-device by design.** One socket per user is stored; a second device replaces the first, and disconnecting any device marks the user offline. Supporting several devices would mean carrying the socket id through every presence key, and we chose not to.
+- **OTP delivery isn't mine.** Codes go out through Twilio (SMS) and Baileys (WhatsApp); I built the throttling and verification around them. SMS is switched off in the demo configuration because sending costs money, so WhatsApp is the only live channel.
+- **No production deployment.** This was a graduation project: it runs locally against a test database, with no load balancer, monitoring or CI/CD.
+- **Nearest-worker search is still slow on large datasets.** The query computes distance for every worker inside the 100 km radius and then sorts them, so `LIMIT` saves no work. The fix is known (KNN ordering, a smaller radius, dropping the extra join in the CTE); it is deferred, not solved.
+- **Contact-info detection flags, it doesn't block.** Flagged messages wait for an admin; nothing is rejected automatically.
 
 ---
 
@@ -901,3 +986,4 @@ npm run test:coverage
 
 ISC
 ]]>
+
